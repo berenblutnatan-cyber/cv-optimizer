@@ -1,61 +1,57 @@
-// Rate limits for v2 routes.
+// Rate limits. Every limiter in the app counts through `limit`.
 //
-// Fixed-window counter. Vercel KV / Upstash when configured; otherwise
-// Postgres (one atomic upsert per request), which production always has. The
-// legacy lib/rateLimit.ts fails OPEN when KV is missing; this one never does:
-// in production, if neither store answers, the AI routes are blocked (and it
-// logs loudly) instead of turning into a free Claude proxy. Outside
-// production without KV, an in-process counter keeps dev and tests honest.
+// Fixed-window counter. Vercel KV / Upstash when it is configured and answers;
+// otherwise Postgres (one atomic upsert per request), which production always
+// has. In production, if neither store answers, `limit` blocks (and logs
+// loudly) instead of turning the AI routes into a free Claude proxy. Outside
+// production, an in-process counter stands in for Postgres.
 
-type Result = { ok: true } | { ok: false; reason: "limited" | "kv_missing" };
+import { kvUsable, withKv } from "@/lib/kvClient";
+
+type Result = { ok: true } | { ok: false; reason: "limited" | "unavailable" };
 
 const memory = new Map<string, { count: number; resetAt: number }>();
 
-function kvConfigured(): boolean {
-  if (!process.env.KV_REST_API_URL && process.env.UPSTASH_REDIS_REST_URL) {
-    process.env.KV_REST_API_URL = process.env.UPSTASH_REDIS_REST_URL;
-  }
-  if (!process.env.KV_REST_API_TOKEN && process.env.UPSTASH_REDIS_REST_TOKEN) {
-    process.env.KV_REST_API_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
-  }
-  return !!process.env.KV_REST_API_URL && !!process.env.KV_REST_API_TOKEN;
-}
-
 export async function limit(opts: { name: string; id: string; cap: number; windowSec: number }): Promise<Result> {
   const key = `rl2:${opts.name}:${opts.id}`;
-  const prod = process.env.NODE_ENV === "production";
+  const verdict = (used: number): Result => (used > opts.cap ? { ok: false, reason: "limited" } : { ok: true });
 
-  if (!kvConfigured()) {
-    if (prod) {
-      try {
-        const used = await postgresIncr(key, opts.windowSec);
-        return used > opts.cap ? { ok: false, reason: "limited" } : { ok: true };
-      } catch (err) {
-        console.error(`[limits] Postgres counter failed on ${opts.name} — blocking (fail closed):`, err);
-        return { ok: false, reason: "kv_missing" };
-      }
+  if (kvUsable()) {
+    try {
+      return verdict(await kvIncr(key, opts.windowSec));
+    } catch (err) {
+      console.error(`[limits] KV failed on ${opts.name}, falling back:`, err);
     }
-    const now = Date.now();
-    const slot = memory.get(key);
-    if (!slot || slot.resetAt <= now) {
-      memory.set(key, { count: 1, resetAt: now + opts.windowSec * 1000 });
-      return { ok: true };
-    }
-    if (slot.count >= opts.cap) return { ok: false, reason: "limited" };
-    slot.count += 1;
-    return { ok: true };
   }
+
+  if (process.env.NODE_ENV !== "production") return verdict(memoryIncr(key, opts.windowSec));
 
   try {
-    const { kv } = await import("@vercel/kv");
-    // INCR is atomic, so two concurrent requests can't both read "cap - 1".
-    const used = await kv.incr(key);
-    if (used === 1) await kv.expire(key, opts.windowSec);
-    return used > opts.cap ? { ok: false, reason: "limited" } : { ok: true };
+    return verdict(await postgresIncr(key, opts.windowSec));
   } catch (err) {
-    console.error(`[limits] KV error on ${opts.name}:`, err);
-    return prod ? { ok: false, reason: "kv_missing" } : { ok: true };
+    console.error(`[limits] Postgres counter failed on ${opts.name}, blocking (fail closed):`, err);
+    return { ok: false, reason: "unavailable" };
   }
+}
+
+/**
+ * Count one request in KV. One transaction: the window's expiry is set with the
+ * key, so a counter can never be left without one (and block its caller forever).
+ */
+async function kvIncr(key: string, windowSec: number): Promise<number> {
+  const [, used] = await withKv((kv) => kv.multi().set(key, 0, { ex: windowSec, nx: true }).incr(key).exec<[unknown, number]>());
+  return used;
+}
+
+function memoryIncr(key: string, windowSec: number): number {
+  const now = Date.now();
+  const slot = memory.get(key);
+  if (!slot || slot.resetAt <= now) {
+    memory.set(key, { count: 1, resetAt: now + windowSec * 1000 });
+    return 1;
+  }
+  slot.count += 1;
+  return slot.count;
 }
 
 /**

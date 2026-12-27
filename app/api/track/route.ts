@@ -1,29 +1,17 @@
 import { NextResponse } from "next/server";
+import { withKv } from "@/lib/kvClient";
 
 export const runtime = "nodejs";
 
 export async function POST() {
   try {
-    // Support projects that have Upstash Redis env vars (from Vercel Marketplace)
-    // while still using @vercel/kv as required.
-    if (!process.env.KV_REST_API_URL && process.env.UPSTASH_REDIS_REST_URL) {
-      process.env.KV_REST_API_URL = process.env.UPSTASH_REDIS_REST_URL;
-    }
-    if (!process.env.KV_REST_API_TOKEN && process.env.UPSTASH_REDIS_REST_TOKEN) {
-      process.env.KV_REST_API_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
-    }
-    if (!process.env.KV_REST_API_READ_ONLY_TOKEN && process.env.UPSTASH_REDIS_REST_TOKEN) {
-      process.env.KV_REST_API_READ_ONLY_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
-    }
-
-    const { kv } = await import("@vercel/kv");
     let count: number;
 
     if (process.env.NODE_ENV === "production") {
       // Atomic increment in production only
-      count = await kv.incr("cv_optimized_count");
+      count = await withKv((kv) => kv.incr("cv_optimized_count"));
     } else {
-      const raw = await kv.get("cv_optimized_count");
+      const raw = await withKv((kv) => kv.get("cv_optimized_count"));
       count = raw == null ? 0 : typeof raw === "number" ? raw : Number(raw);
       if (!Number.isFinite(count)) count = 0;
     }
