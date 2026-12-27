@@ -7,13 +7,11 @@
 //   - signed-in users  -> generous per-user hourly cap (a full build is ~20 turns)
 //   - anonymous users  -> tighter per-IP hourly cap
 //
-// Best-effort: the counter lives in Vercel KV and FAILS OPEN if KV is
-// unavailable (prod currently has no KV store provisioned — see memory
-// "credits-and-rate-limits"). Same posture as the rest of the app: the feature
-// keeps working if KV is down, the cap simply isn't enforced until KV exists.
+// The counting itself is lib/limits (KV, then Postgres). If no store answers at
+// all this still FAILS OPEN: a visitor mid-CV keeps going.
 
 import type { NextRequest } from "next/server";
-import { kv } from "@vercel/kv";
+import { clientIp, limit } from "@/lib/limits";
 
 type ChatKind = "build" | "parse" | "fetch";
 
@@ -43,16 +41,10 @@ const LIMIT_MESSAGE: Record<ChatKind, { user: string; anon: string }> = {
   },
 };
 
-function clientIp(request: NextRequest): string {
-  const xff = request.headers.get("x-forwarded-for");
-  if (xff) return xff.split(",")[0]!.trim();
-  return request.headers.get("x-real-ip")?.trim() || "unknown";
-}
-
 /**
  * Increment-and-check an hourly counter for this caller. Returns `{ ok: false,
  * error }` when the cap is exceeded; `{ ok: true }` otherwise (including when
- * KV is unavailable — fail open).
+ * no store answers — fail open).
  */
 export async function chatRateLimit(
   request: NextRequest,
@@ -61,19 +53,11 @@ export async function chatRateLimit(
 ): Promise<{ ok: boolean; error?: string }> {
   const anon = !userId;
   const cap = anon ? CAPS[kind].anon : CAPS[kind].user;
-  const key = anon
-    ? `chat:${kind}:ip:${clientIp(request)}`
-    : `chat:${kind}:u:${userId}`;
+  const id = anon ? `ip:${clientIp(request)}` : `u:${userId}`;
 
-  try {
-    const raw = await kv.get(key);
-    const used = typeof raw === "number" ? raw : Number(raw ?? 0);
-    if (Number.isFinite(used) && used >= cap) {
-      return { ok: false, error: anon ? LIMIT_MESSAGE[kind].anon : LIMIT_MESSAGE[kind].user };
-    }
-    await kv.set(key, (Number.isFinite(used) ? used : 0) + 1, { ex: 60 * 60 });
-  } catch (err) {
-    console.warn(`[chat/${kind}] KV rate-limit unavailable:`, err);
+  const rl = await limit({ name: `chat-${kind}`, id, cap, windowSec: 60 * 60 });
+  if (!rl.ok && rl.reason === "limited") {
+    return { ok: false, error: anon ? LIMIT_MESSAGE[kind].anon : LIMIT_MESSAGE[kind].user };
   }
   return { ok: true };
 }
